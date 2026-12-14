@@ -237,13 +237,21 @@
 (define e valor-entero)   ; abreviatura solo para estas pruebas
 (define s valor-cadena)
 
-(prueba-directa "primitivas: suma n-aria"
-  (lambda () (prim '+ (list (e 1) (e 2) (e 3)))) "6")
-(prueba-directa "primitivas: resta n-aria y división entera"
-  (lambda () (string-append (prim '- (list (e 10) (e 3) (e 2))) "|"
+(prueba-directa "primitivas: suma de dos enteros"
+  (lambda () (prim '+ (list (e 1) (e 2)))) "3")
+(prueba-directa-error "primitivas: aridad fija, + con tres operandos"
+  (lambda () (prim '+ (list (e 1) (e 2) (e 3)))) "requiere 2 operando(s) y llegaron 3")
+(prueba-directa-error "primitivas: aridad fija, not con dos operandos"
+  (lambda () (prim 'not (list (valor-booleano #t) (valor-booleano #f))))
+  "requiere 1 operando(s) y llegaron 2")
+(prueba-directa "primitivas: resta, división entera y módulo"
+  (lambda () (string-append (prim '- (list (e 10) (e 3))) "|"
                             (prim '/ (list (e 7) (e 2))) "|"
+                            (prim '/ (list (e -7) (e 2))) "|"
                             (prim '% (list (e 7) (e 3)))))
-  "5|3|1")
+  "7|3|-3|1")
+(prueba-directa "primitivas: división de flotantes"
+  (lambda () (prim '/ (list (valor-flotante 7.0) (valor-flotante 2.0)))) "3.5")
 (prueba-directa "primitivas: flotantes"
   (lambda () (prim '+ (list (valor-flotante 1.5) (valor-flotante 2.5)))) "4.0")
 (prueba-directa-error "primitivas: división por cero"
@@ -267,7 +275,9 @@
                             (prim 'to-string (list (e 7)))))
   "hola|4|42|7")
 (prueba-directa-error "primitivas: to-number de un texto que no es número"
-  (lambda () (prim 'to-number (list (s "abc")))) "no es un numero valido")
+  (lambda () (prim 'to-number (list (s "abc")))) "no es un numero entero valido")
+(prueba-directa-error "primitivas: to-number solo acepta enteros"
+  (lambda () (prim 'to-number (list (s "2.5")))) "2.5 no es un numero entero valido")
 (prueba-directa "primitivas: print devuelve unit"
   (lambda () (prim 'print (list (s "hola desde print")))) "unit")
 (prueba-directa "eval-begin devuelve el último valor"

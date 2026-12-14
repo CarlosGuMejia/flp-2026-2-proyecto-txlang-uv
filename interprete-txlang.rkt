@@ -1006,32 +1006,35 @@
 
 
 ;; ---- Primitivas (Carlos) ----------------------------------------------
+;;
+;; Aridad fija. Cada primitiva recibe exactamente la cantidad de operandos
+;; que dicen sus reglas de tipo (sección 7): dos para las aritméticas, las
+;; relacionales, and, or y concat; uno para not, length, to-string,
+;; to-number y print. La tabla aridad-primitiva es la única fuente de ese
+;; dato: la consultan aplicar-primitiva y el chequeador de tipos, así que
+;; el intérprete y las reglas de tipo no pueden contradecirse.
+;;
+;; and y or no hacen cortocircuito: son primitivas, y eval-prim evalúa
+;; todos los operandos de izquierda a derecha antes de aplicarlas.
 
-;; Reduce una lista de izquierda a derecha: (f (f a b) c)...
-(define reducir
-  (lambda (f lst)
-    (letrec ((bucle (lambda (acc resto)
-                      (if (null? resto)
-                          acc
-                          (bucle (f acc (car resto)) (cdr resto))))))
-      (bucle (car lst) (cdr lst)))))
+(define primitivas-unarias '(not length to-string to-number print))
 
-(define un-solo-argumento
+;; aridad-primitiva : simbolo -> numero
+(define aridad-primitiva
+  (lambda (op)
+    (if (memv op primitivas-unarias) 1 2)))
+
+;; verificar-aridad : simbolo x lista de valor -> #t, o error
+(define verificar-aridad
   (lambda (op args)
-    (if (= (length args) 1)
-        (car args)
-        (eopl:error op "requiere exactamente 1 operando y llegaron ~s"
-                    (length args)))))
-
-(define exactamente-dos
-  (lambda (op args)
-    (if (= (length args) 2)
+    (if (= (length args) (aridad-primitiva op))
         #t
-        (eopl:error op "requiere exactamente 2 operandos y llegaron ~s"
-                    (length args)))))
+        (eopl:error op "requiere ~s operando(s) y llegaron ~s"
+                    (aridad-primitiva op) (length args)))))
 
 ;; ---- numéricas ----
 
+;; 'entero, 'flotante o #f si el valor no es un número.
 (define clase-numerica
   (lambda (v)
     (cases valor v
@@ -1046,15 +1049,15 @@
           c
           (eopl:error op "~a no es un numero" (valor->texto v))))))
 
-;; Todos los operandos deben ser de la misma clase numérica.
-(define verificar-clase
-  (lambda (op args clase)
-    (cond ((null? args) clase)
-          ((eqv? (clase-numerica (car args)) clase)
-           (verificar-clase op (cdr args) clase))
-          (else (eopl:error op
-                  "los operandos deben ser numericos del mismo tipo y llego ~a"
-                  (valor->texto (car args)))))))
+;; Los dos operandos deben ser de la misma clase numérica; devuelve la clase.
+(define misma-clase
+  (lambda (op a b)
+    (let ((clase (clase-de op a)))
+      (if (eqv? (clase-numerica b) clase)
+          clase
+          (eopl:error op
+                      "los operandos deben ser numericos del mismo tipo y llego ~a"
+                      (valor->texto b))))))
 
 (define numero-crudo
   (lambda (v)
@@ -1069,6 +1072,7 @@
         (valor-entero n)
         (valor-flotante n))))
 
+;; Entre enteros / es la división entera (quotient) y % solo acepta enteros.
 (define operar-dos
   (lambda (op clase a b)
     (cond ((eqv? op '+) (+ a b))
@@ -1085,29 +1089,24 @@
                  (else (remainder a b)))))))
 
 (define operar-aritmetica
-  (lambda (op args)
-    (if (null? args)
-        (eopl:error op "requiere al menos un operando")
-        (let ((clase (verificar-clase op args (clase-de op (car args)))))
-          (construir-numero
-           clase
-           (reducir (lambda (a b) (operar-dos op clase a b))
-                    (map numero-crudo args)))))))
+  (lambda (op a b)
+    (let ((clase (misma-clase op a b)))
+      (construir-numero clase
+                        (operar-dos op clase (numero-crudo a) (numero-crudo b))))))
 
 ;; ---- relacionales ----
 
 (define comparar-numeros
-  (lambda (op args)
+  (lambda (op a b)
     (begin
-      (exactamente-dos op args)
-      (verificar-clase op args (clase-de op (car args)))
-      (let ((a (numero-crudo (car args)))
-            (b (numero-crudo (cadr args))))
+      (misma-clase op a b)
+      (let ((x (numero-crudo a))
+            (y (numero-crudo b)))
         (valor-booleano
-         (cond ((eqv? op '>) (> a b))
-               ((eqv? op '<) (< a b))
-               ((eqv? op '>=) (>= a b))
-               (else (<= a b))))))))
+         (cond ((eqv? op '>) (> x y))
+               ((eqv? op '<) (< x y))
+               ((eqv? op '>=) (>= x y))
+               (else (<= x y))))))))
 
 ;; == y != comparan valores de la misma clase: números, cadenas,
 ;; caracteres o booleanos.
@@ -1122,32 +1121,28 @@
       (else (eopl:error op "no se puede comparar ~a" (valor->texto v))))))
 
 (define comparar-igualdad
-  (lambda (op args)
-    (begin
-      (exactamente-dos op args)
-      (let ((a (comparable op (car args)))
-            (b (comparable op (cadr args))))
-        (if (eqv? (car a) (car b))
-            (valor-booleano (if (eqv? op '==)
-                                (equal? (cdr a) (cdr b))
-                                (not (equal? (cdr a) (cdr b)))))
-            (eopl:error op "no se pueden comparar valores de distinto tipo: ~a y ~a"
-                        (valor->texto (car args))
-                        (valor->texto (cadr args))))))))
+  (lambda (op a b)
+    (let ((x (comparable op a))
+          (y (comparable op b)))
+      (if (eqv? (car x) (car y))
+          (valor-booleano (if (eqv? op '==)
+                              (equal? (cdr x) (cdr y))
+                              (not (equal? (cdr x) (cdr y)))))
+          (eopl:error op "no se pueden comparar valores de distinto tipo: ~a y ~a"
+                      (valor->texto a)
+                      (valor->texto b))))))
 
 ;; ---- booleanas ----
 
+;; Revisa los dos operandos antes de combinarlos, para que un segundo
+;; operando no booleano siempre se reporte.
 (define operar-booleana
-  (lambda (op args)
-    (cond ((eqv? op 'not)
-           (valor-booleano (not (booleano-de (un-solo-argumento 'not args) 'not))))
-          ((null? args) (eopl:error op "requiere al menos un operando"))
-          (else
-           (let ((bs (map (lambda (v) (booleano-de v op)) args)))
-             (valor-booleano
-              (if (eqv? op 'and)
-                  (reducir (lambda (a b) (and a b)) bs)
-                  (reducir (lambda (a b) (or a b)) bs))))))))
+  (lambda (op a b)
+    (let ((x (booleano-de a op))
+          (y (booleano-de b op)))
+      (valor-booleano (if (eqv? op 'and)
+                          (and x y)
+                          (or x y))))))
 
 ;; ---- cadenas, conversión y print ----
 
@@ -1158,16 +1153,17 @@
       (else (eopl:error quien "se esperaba una cadena y llego ~a"
                         (valor->texto v))))))
 
+;; to-number : string -> int. El tipo de la conversión tiene que conocerse
+;; antes de ejecutar, así que solo acepta textos que representen enteros.
 (define texto->numero
   (lambda (s)
     (let ((n (string->number s)))
-      (cond ((not n) (eopl:error 'to-number "~a no es un numero valido" s))
-            ((and (integer? n) (exact? n)) (valor-entero n))
-            ((and (real? n) (not (exact? n))) (valor-flotante n))
-            (else (eopl:error 'to-number "~a no es un numero valido" s))))))
+      (if (and n (integer? n) (exact? n))
+          (valor-entero n)
+          (eopl:error 'to-number "~a no es un numero entero valido" s)))))
 
-;; print escribe en la consola y devuelve unit. No es parte del almacén,
-;; así que una reversión (entrega 2) no puede deshacerlo.
+;; print escribe en la consola y devuelve unit. La consola no es parte del
+;; almacén, así que una transacción que aborta no puede deshacerlo.
 (define imprimir
   (lambda (v)
     (begin
@@ -1176,27 +1172,25 @@
 
 ;; ---- despacho ----
 
+;; aplicar-primitiva : simbolo x lista de valor -> valor
 (define aplicar-primitiva
   (lambda (op args)
-    (cond ((memv op '(+ - * / %)) (operar-aritmetica op args))
-          ((memv op '(> < >= <=)) (comparar-numeros op args))
-          ((memv op '(== !=)) (comparar-igualdad op args))
-          ((memv op '(and or not)) (operar-booleana op args))
-          ((eqv? op 'concat)
-           (if (null? args)
-               (eopl:error 'concat "requiere al menos un operando")
-               (valor-cadena
-                (reducir string-append
-                         (map (lambda (v) (cadena-de v 'concat)) args)))))
-          ((eqv? op 'length)
-           (valor-entero
-            (string-length (cadena-de (un-solo-argumento 'length args) 'length))))
-          ((eqv? op 'to-string)
-           (valor-cadena (valor->texto (un-solo-argumento 'to-string args))))
-          ((eqv? op 'to-number)
-           (texto->numero (cadena-de (un-solo-argumento 'to-number args) 'to-number)))
-          ((eqv? op 'print) (imprimir (un-solo-argumento 'print args)))
-          (else (eopl:error 'aplicar-primitiva "primitiva desconocida ~s" op)))))
+    (begin
+      (verificar-aridad op args)
+      (cond ((memv op '(+ - * / %)) (operar-aritmetica op (car args) (cadr args)))
+            ((memv op '(> < >= <=)) (comparar-numeros op (car args) (cadr args)))
+            ((memv op '(== !=)) (comparar-igualdad op (car args) (cadr args)))
+            ((memv op '(and or)) (operar-booleana op (car args) (cadr args)))
+            ((eqv? op 'not) (valor-booleano (not (booleano-de (car args) 'not))))
+            ((eqv? op 'concat)
+             (valor-cadena (string-append (cadena-de (car args) 'concat)
+                                          (cadena-de (cadr args) 'concat))))
+            ((eqv? op 'length)
+             (valor-entero (string-length (cadena-de (car args) 'length))))
+            ((eqv? op 'to-string) (valor-cadena (valor->texto (car args))))
+            ((eqv? op 'to-number) (texto->numero (cadena-de (car args) 'to-number)))
+            ((eqv? op 'print) (imprimir (car args)))
+            (else (eopl:error 'aplicar-primitiva "primitiva desconocida ~s" op))))))
 
 ;; prim-exp: evalúa los operandos de izquierda a derecha y aplica.
 (define eval-prim
