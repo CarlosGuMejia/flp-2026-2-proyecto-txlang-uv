@@ -335,6 +335,201 @@
 ;; (prueba-tipo "tipo de un proc" "proc (x: int) x end" "(int -> int)")
 ;; (prueba-rechazo "suma de int y bool" "+(1, true)")
 
+;; ---- Almacén con transacciones, sin parser (Carlos) -------------------
+
+;; Contenido de todo el almacén como texto: "v0|v1|...".
+(define almacen->texto
+  (lambda ()
+    (letrec ((recorrer (lambda (i)
+                         (if (>= i (length the-almacen))
+                             ""
+                             (string-append (valor->texto (almacen-leer i)) "|"
+                                            (recorrer (+ i 1)))))))
+      (recorrer 0))))
+
+(prueba-directa "transacción: revertir deja el valor de entrada aunque se escriba dos veces"
+  (lambda ()
+    (begin
+      (inicializar-almacen!)
+      (almacen-reservar! (e 1))
+      (almacen-reservar! (e 2))
+      (almacen-abrir-transaccion!)
+      (almacen-escribir! 0 (e 10))
+      (almacen-escribir! 0 (e 20))
+      (almacen-escribir! 1 (e 30))
+      (let ((dentro (almacen->texto)))
+        (begin
+          (almacen-revertir-transaccion!)
+          (string-append dentro " -> " (almacen->texto))))))
+  "20|30| -> 1|2|")
+
+(prueba-directa "transacción: revertir descarta las celdas creadas adentro"
+  (lambda ()
+    (begin
+      (inicializar-almacen!)
+      (almacen-reservar! (e 1))
+      (almacen-abrir-transaccion!)
+      (almacen-reservar! (e 7))
+      (almacen-escribir! 1 (e 8))
+      (almacen-revertir-transaccion!)
+      (string-append (almacen->texto) " abiertas="
+                     (number->string (almacen-transacciones-abiertas)))))
+  "1| abiertas=0")
+
+(prueba-directa "transacción: confirmar deja las escrituras"
+  (lambda ()
+    (begin
+      (inicializar-almacen!)
+      (almacen-reservar! (e 1))
+      (almacen-abrir-transaccion!)
+      (almacen-escribir! 0 (e 5))
+      (almacen-reservar! (e 6))
+      (almacen-confirmar-transaccion!)
+      (almacen->texto)))
+  "5|6|")
+
+(prueba-directa "transacción anidada: la hija que revierte deshace solo lo suyo"
+  (lambda ()
+    (begin
+      (inicializar-almacen!)
+      (almacen-reservar! (e 1))
+      (almacen-reservar! (e 1))
+      (almacen-abrir-transaccion!)
+      (almacen-escribir! 0 (e 2))
+      (almacen-abrir-transaccion!)
+      (almacen-escribir! 0 (e 50))
+      (almacen-escribir! 1 (e 99))
+      (almacen-revertir-transaccion!)
+      (let ((tras-hija (almacen->texto)))
+        (begin
+          (almacen-confirmar-transaccion!)
+          (string-append tras-hija " -> " (almacen->texto))))))
+  "2|1| -> 2|1|")
+
+(prueba-directa "transacción anidada: lo que la hija confirmó lo revierte la padre"
+  (lambda ()
+    (begin
+      (inicializar-almacen!)
+      (almacen-reservar! (e 1))
+      (almacen-reservar! (e 1))
+      (almacen-abrir-transaccion!)
+      (almacen-reservar! (e 3))          ; celda 2, creada por la padre
+      (almacen-abrir-transaccion!)
+      (almacen-escribir! 1 (e 99))
+      (almacen-escribir! 2 (e 4))        ; la hija escribe una celda de la padre
+      (almacen-confirmar-transaccion!)
+      (let ((tras-hija (almacen->texto)))
+        (begin
+          (almacen-revertir-transaccion!)
+          (string-append tras-hija " -> " (almacen->texto))))))
+  "1|99|4| -> 1|1|")
+
+(prueba-directa-error "transacción: revertir sin transacción abierta"
+  (lambda () (begin (inicializar-almacen!) (almacen-revertir-transaccion!)))
+  "no hay ninguna transaccion abierta")
+
+;; ---- Programas con atomic y abort (Carlos) -----------------------------
+
+(define contiene?
+  (lambda (texto fragmento)
+    (let ((n (string-length texto)) (m (string-length fragmento)))
+      (letrec ((desde (lambda (i)
+                        (cond ((> (+ i m) n) #f)
+                              ((string=? (substring texto i (+ i m)) fragmento) #t)
+                              (else (desde (+ i 1)))))))
+        (desde 0)))))
+
+;; El programa se rechaza y el mensaje contiene el fragmento esperado.
+(define prueba-error
+  (lambda (etiqueta texto fragmento)
+    (let ((r (intentar texto)))
+      (if (and (empieza-con-error? r) (contiene? r fragmento))
+          (begin (set! pasadas (+ pasadas 1))
+                 (eopl:printf "  ok    ~a  [~a]~%" etiqueta r))
+          (begin (set! fallidas (+ fallidas 1))
+                 (eopl:printf "  FALLA ~a: se esperaba un error con ~s y llegó ~s~%"
+                              etiqueta fragmento r))))))
+
+(prueba "atomic que confirma: el bloque vale lo del cuerpo y la escritura queda"
+  "let c = ref(1) in
+     let v = atomic begin set c := 7; +(deref(c), 1) end onfail (m) 0 end
+     in +(*(v, 10), deref(c)) end
+   end"
+  "87")
+(prueba "atomic que aborta: el bloque vale lo del manejador y la celda vuelve"
+  "let c = ref(1) in
+     let v = atomic begin set c := 7; abort(\"no\") end onfail (m) -1 end
+     in +(*(v, 10), deref(c)) end
+   end"
+  "-9")
+(prueba "dentro del bloque deref ve lo tentativo; afuera, lo revertido"
+  "let c = ref(1) in
+     let m = atomic begin set c := 5; abort(to-string(deref(c))) end onfail (m) m end
+     in concat(m, concat(\"/\", to-string(deref(c)))) end
+   end"
+  "5/1")
+(prueba "las celdas creadas en un bloque que aborta se descartan"
+  "let a = ref(0) in
+     begin
+       atomic begin ref(1); ref(2); abort(\"x\") end onfail (m) unit end;
+       to-string(ref(9))
+     end
+   end"
+  "<ref 1>")
+(prueba "abort salta desde dentro de un procedimiento y revierte todo el bloque"
+  "let saldo = ref(100),
+       retirar = proc (r: ref(int), x: int)
+                   if <(deref(r), x) then abort(\"no alcanza\")
+                   else set r := -(deref(r), x) end
+                 end
+   in begin
+        atomic begin apply retirar(saldo, 30); apply retirar(saldo, 100) end
+        onfail (m) unit end;
+        deref(saldo)
+      end
+   end"
+  "100")
+(prueba "anidadas: la hija que aborta revierte solo lo suyo"
+  "let a = ref(1), b = ref(1) in
+     begin
+       atomic
+         begin
+           set a := 2;
+           atomic begin set b := 99; abort(\"hija\") end onfail (m) unit end;
+           set b := +(deref(b), 10)
+         end
+       onfail (m) unit end;
+       +(*(deref(a), 100), deref(b))
+     end
+   end"
+  "211")
+(prueba "anidadas: un abort en el manejador de la hija lo atrapa la padre"
+  "let a = ref(0) in
+     concat(atomic
+              begin
+                set a := 1;
+                atomic abort(\"hija\") onfail (m) abort(concat(\"re-\", m)) end
+              end
+            onfail (m) m end,
+            to-string(deref(a)))
+   end"
+  "re-hija0")
+(prueba "anidadas: lo que la hija confirmó lo deshace la padre al abortar"
+  "let a = ref(1) in
+     begin
+       atomic
+         begin
+           atomic set a := 2 onfail (m) unit end;
+           abort(\"padre\")
+         end
+       onfail (m) unit end;
+       deref(a)
+     end
+   end"
+  "1")
+(prueba-error "abort fuera de todo bloque atomic"
+  "abort(\"sin bloque\")" "abort fuera de un bloque atomic: sin bloque")
+
 ;;; ==========================================================
 ;;; Resumen
 ;;; ==========================================================

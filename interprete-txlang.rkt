@@ -390,22 +390,49 @@
 ;;; ==========================================================
 ;;; 5. TAD almacén
 ;;; ==========================================================
-;; ;; Interfaz:
-;;   (inicializar-almacen!)         -> deja el almacén vacío
-;;   (almacen-reservar! v)          -> crea una celda con v y devuelve su referencia
-;;   (almacen-leer ref)             -> contenido de la celda ref
-;;   (almacen-escribir! ref v)      -> reemplaza el contenido de la celda ref
+;; Liga referencias a valores, y lleva el registro que permite deshacer lo
+;; que escribe un bloque atomic.
 ;;
-;; Representación: una lista de valores guardada en una variable global.
-;; La referencia n es la posición n de la lista. Todo el que toque la
-;; memoria pasa por estas cuatro funciones, así que la segunda entrega puede
-;; agregar el registro de cambios aquí adentro sin tocar el resto.
+;; Interfaz:
+;;   (inicializar-almacen!)             -> almacén vacío, sin transacciones abiertas
+;;   (almacen-reservar! v)              -> crea una celda con v y devuelve su referencia
+;;   (almacen-leer ref)                 -> contenido de la celda ref
+;;   (almacen-escribir! ref v)          -> reemplaza el contenido de la celda ref
+;;   (almacen-abrir-transaccion!)       -> empieza a registrar las escrituras
+;;   (almacen-confirmar-transaccion!)   -> las escrituras quedan; el registro pasa a
+;;                                         la transacción padre o se descarta
+;;   (almacen-revertir-transaccion!)    -> el almacén vuelve a como estaba al abrir
+;;   (almacen-transacciones-abiertas)   -> cuántas transacciones hay abiertas
+;;
+;; Representación: the-almacen es una lista de valores y la referencia n es
+;; la posición n de la lista. Nadie fuera de esta sección toca the-almacen
+;; ni la pila de transacciones: todo pasa por las funciones de la interfaz.
+;;
+;; Qué anota una transacción. Al abrirse guarda el tamaño del almacén. En la
+;; PRIMERA escritura de cada celda que ya existía al abrir, guarda el par
+;; (referencia . valor que tenía la celda antes de esa escritura). Las
+;; escrituras siguientes a la misma celda no se anotan: el valor de entrada
+;; ya está guardado. Las celdas creadas adentro (posiciones >= tamaño) no se
+;; anotan nunca: al revertir, el almacén se corta a su tamaño de entrada y
+;; esas celdas desaparecen.
 
 (define the-almacen 'sin-inicializar)
 
+;; Una transacción abierta: el tamaño del almacén al abrirla y el registro
+;; de valores anteriores, con la escritura más reciente primero.
+(define-datatype transaccion transaccion?
+  (una-transaccion
+   (tamano integer?)
+   (registro list?)))
+
+;; Pila de transacciones abiertas, la más interna arriba.
+(define pila-transacciones '())
+
 (define inicializar-almacen!
   (lambda ()
-    (set! the-almacen '())))
+    (begin
+      (set! the-almacen '())
+      (set! pila-transacciones '()))))
 
 (define referencia-valida?
   (lambda (ref)
@@ -413,6 +440,8 @@
          (>= ref 0)
          (< ref (length the-almacen)))))
 
+;; Las celdas nuevas van al final, así que dentro de una transacción
+;; siempre quedan en posiciones >= al tamaño que tenía el almacén al abrirla.
 (define almacen-reservar!
   (lambda (v)
     (let ((ref (length the-almacen)))
@@ -433,11 +462,113 @@
         (cons v (cdr lst))
         (cons (car lst) (reemplazar-en (cdr lst) (- i 1) v)))))
 
+;; Los primeros n elementos de lst.
+(define primeros
+  (lambda (lst n)
+    (if (= n 0)
+        '()
+        (cons (car lst) (primeros (cdr lst) (- n 1))))))
+
+;; Antes de escribir se anota el valor anterior (si toca) y después se
+;; escribe. Así deref, que lee the-almacen, ve lo que la transacción escribió.
 (define almacen-escribir!
   (lambda (ref v)
     (if (referencia-valida? ref)
-        (set! the-almacen (reemplazar-en the-almacen ref v))
+        (begin
+          (registrar-escritura! ref)
+          (set! the-almacen (reemplazar-en the-almacen ref v)))
         (eopl:error 'almacen-escribir! "Referencia invalida: ~s" ref))))
+
+;; Anota en la transacción más interna el valor que tiene ahora la celda ref,
+;; si la celda ya existía al abrir la transacción y si es su primera
+;; escritura en ella. Sin transacción abierta no hace nada.
+(define registrar-escritura!
+  (lambda (ref)
+    (if (null? pila-transacciones)
+        #t
+        (cases transaccion (car pila-transacciones)
+          (una-transaccion (tamano registro)
+            (if (or (>= ref tamano) (assv ref registro))
+                #t
+                (set! pila-transacciones
+                      (cons (una-transaccion
+                             tamano
+                             (cons (cons ref (list-ref the-almacen ref)) registro))
+                            (cdr pila-transacciones)))))))))
+
+(define almacen-transacciones-abiertas
+  (lambda () (length pila-transacciones)))
+
+(define almacen-abrir-transaccion!
+  (lambda ()
+    (set! pila-transacciones
+          (cons (una-transaccion (length the-almacen) '())
+                pila-transacciones))))
+
+;; La transacción más interna, o error si no hay ninguna.
+(define transaccion-actual
+  (lambda (quien)
+    (if (null? pila-transacciones)
+        (eopl:error quien "no hay ninguna transaccion abierta")
+        (car pila-transacciones))))
+
+;; Confirmar: las escrituras ya están en the-almacen, así que solo se saca
+;; la transacción de la pila. Si había una padre, hereda las anotaciones de
+;; la hija que le sirven: las de celdas que existían cuando abrió la padre
+;; y que la padre todavía no tenía anotadas. Para esas celdas el valor al
+;; entrar a la hija es el mismo que al entrar a la padre, porque ninguna
+;; escritura de la padre las había tocado. Sin padre, el registro se descarta.
+(define almacen-confirmar-transaccion!
+  (lambda ()
+    (cases transaccion (transaccion-actual 'confirmar)
+      (una-transaccion (tamano-hija registro-hija)
+        (begin
+          (set! pila-transacciones (cdr pila-transacciones))
+          (if (null? pila-transacciones)
+              #t
+              (cases transaccion (car pila-transacciones)
+                (una-transaccion (tamano registro)
+                  (set! pila-transacciones
+                        (cons (una-transaccion
+                               tamano
+                               (append (heredables registro-hija tamano registro)
+                                       registro))
+                              (cdr pila-transacciones)))))))))))
+
+;; Las anotaciones de la hija que la padre debe heredar, en el mismo orden.
+(define heredables
+  (lambda (registro-hija tamano-padre registro-padre)
+    (cond ((null? registro-hija) '())
+          ((or (>= (car (car registro-hija)) tamano-padre)
+               (assv (car (car registro-hija)) registro-padre))
+           (heredables (cdr registro-hija) tamano-padre registro-padre))
+          (else (cons (car registro-hija)
+                      (heredables (cdr registro-hija) tamano-padre registro-padre))))))
+
+;; Revertir: cada celda anotada vuelve a su valor de entrada, empezando por
+;; la escritura más reciente (orden inverso al de las escrituras); luego el
+;; almacén se corta al tamaño que tenía al abrir, lo que descarta las celdas
+;; creadas adentro. La restauración escribe directo en the-almacen para no
+;; anotar nada nuevo.
+(define almacen-revertir-transaccion!
+  (lambda ()
+    (cases transaccion (transaccion-actual 'revertir)
+      (una-transaccion (tamano registro)
+        (begin
+          (restaurar! registro)
+          (set! the-almacen (primeros the-almacen tamano))
+          (set! pila-transacciones (cdr pila-transacciones)))))))
+
+(define restaurar!
+  (lambda (registro)
+    (if (null? registro)
+        #t
+        (begin
+          (set! the-almacen (reemplazar-en the-almacen
+                                           (car (car registro))
+                                           (cdr (car registro))))
+          (restaurar! (cdr registro))))))
+
 ;;; ==========================================================
 ;;; 6. Valores expresados
 ;;; ==========================================================
@@ -533,14 +664,69 @@
       (new-exp (nombre campos exps) (eval-new nombre campos exps amb))
       (field-exp (e campo) (eval-field e campo amb)))))
 
-;; Segunda entrega: atomic, abort, registros (new y field).
+;; ---- atomic y abort (Carlos) ------------------------------------------
+;;
+;; abort tiene que salir de lo que esté evaluando, por profundo que sea, y
+;; volver al atomic más interno. Eso es una salida no local, y en EOPL se
+;; hace con continuaciones (capítulo 5): al entrar al bloque se captura con
+;; call-with-current-continuation el punto al que el bloque devuelve su
+;; resultado; abort invoca esa continuación con el mensaje.
+;;
+;; pila-salidas guarda una continuación por cada atomic abierto, la del más
+;; interno arriba, y crece y decrece junto con la pila de transacciones del
+;; almacén: cada atomic abre una transacción y empuja una salida, y al
+;; terminar (bien o abortando) saca las dos.
+
+;; Lo que devuelve el cuerpo de un atomic: terminó con un valor, o abortó
+;; con un mensaje.
+(define-datatype resultado-atomic resultado-atomic?
+  (termino (v valor?))
+  (aborto (mensaje string?)))
+
+(define pila-salidas '())
+
+(define inicializar-salidas!
+  (lambda () (set! pila-salidas '())))
+
+;; atomic cuerpo onfail (var) manejador end
+;; 1. Abre la transacción y registra la salida.
+;; 2. Evalúa el cuerpo. Si termina, la continuación recibe (termino v);
+;;    si el cuerpo evalúa abort, la recibe (aborto mensaje).
+;; 3. Saca la salida. Con termino, confirma y el bloque vale v. Con aborto,
+;;    revierte y evalúa el manejador con var ligado al mensaje. El
+;;    manejador corre ya fuera de esta transacción, así que un abort dentro
+;;    de él lo atrapa el atomic padre.
 (define eval-atomic
   (lambda (cuerpo var manejador amb)
-    (eopl:error 'atomic "llega en la segunda entrega")))
+    (let ((r (call-with-current-continuation
+              (lambda (salir)
+                (begin
+                  (almacen-abrir-transaccion!)
+                  (set! pila-salidas (cons salir pila-salidas))
+                  (termino (value-of cuerpo amb)))))))
+      (begin
+        (set! pila-salidas (cdr pila-salidas))
+        (cases resultado-atomic r
+          (termino (v)
+            (begin
+              (almacen-confirmar-transaccion!)
+              v))
+          (aborto (mensaje)
+            (begin
+              (almacen-revertir-transaccion!)
+              (value-of manejador
+                        (ambiente-extendido (list var)
+                                            (list (valor-cadena mensaje))
+                                            amb)))))))))
 
+;; abort(E): E debe ser una cadena. Salta al atomic más interno; fuera de
+;; todo atomic detiene el programa con un error.
 (define eval-abort
   (lambda (e amb)
-    (eopl:error 'abort "llega en la segunda entrega")))
+    (let ((mensaje (cadena-de (value-of e amb) 'abort)))
+      (if (null? pila-salidas)
+          (eopl:error 'abort "abort fuera de un bloque atomic: ~a" mensaje)
+          ((car pila-salidas) (aborto mensaje))))))
 
 (define eval-new
   (lambda (nombre campos exps amb)
@@ -911,6 +1097,7 @@
       (begin
         (chequear-programa pgm)
         (inicializar-almacen!)
+        (inicializar-salidas!)
         (cases programa pgm
           (un-programa (decls cuerpo) (value-of cuerpo (ambiente-vacio))))))))
 
