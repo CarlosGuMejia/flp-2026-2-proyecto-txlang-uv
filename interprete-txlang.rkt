@@ -709,17 +709,439 @@
           ((memv (car ids) otros) (primero-que-no-esta (cdr ids) otros))
           (else (car ids)))))
 
-;; ---- Chequeo del programa ---------------------------------------------
-;; Recibe el programa y lo devuelve si está bien tipado; si no, aborta con
-;; eopl:error antes de que se evalúe. Mientras no exista, deja pasar todo.
+;; ---- Tipos --------------------------------------------------------------
+;;
+;; El chequeador usa el mismo datatype tipo que genera la gramática
+;; (int-type, ref-type, proc-type, named-type...): lo que el programador
+;; escribe y lo que el chequeador compara son la misma estructura, porque
+;; en TxLang-UV todo tipo se declara y no hay variables de tipo.
+;;
+;; Le agrega un tipo interno que nadie puede escribir: sin-retorno, el tipo
+;; de abort(E). De esa expresión no se regresa, así que es compatible con
+;; cualquier tipo esperado. Se representa como un named-type cuyo nombre,
+;; <sin-retorno>, no puede ser un identificador porque empieza con <.
 
+(define tipo-sin-retorno (named-type '<sin-retorno>))
+
+(define sin-retorno?
+  (lambda (t)
+    (cases tipo t
+      (named-type (n) (eqv? n '<sin-retorno>))
+      (else #f))))
+
+;; tipo->texto : tipo -> string. Es el unparse del tipo: "int", "ref(bool)",
+;; "(int, bool -> int)".
+(define tipo->texto unparse-tipo)
+
+;; Clase de un tipo, para comparar sin bajar a sus componentes.
+(define etiqueta-tipo
+  (lambda (t)
+    (cases tipo t
+      (int-type () 'int)
+      (float-type () 'float)
+      (bool-type () 'bool)
+      (string-type () 'string)
+      (char-type () 'char)
+      (unit-type () 'unit)
+      (ref-type (interno) 'ref)
+      (proc-type (args res) 'proc)
+      (named-type (n) 'registro))))
+
+;; tipos-iguales? : tipo x tipo -> bool
+;; Igualdad estructural; sin-retorno es igual a cualquier tipo.
+(define tipos-iguales?
+  (lambda (t1 t2)
+    (cond ((or (sin-retorno? t1) (sin-retorno? t2)) #t)
+          ((not (eqv? (etiqueta-tipo t1) (etiqueta-tipo t2))) #f)
+          (else
+           (cases tipo t1
+             (ref-type (i1)
+               (cases tipo t2
+                 (ref-type (i2) (tipos-iguales? i1 i2))
+                 (else #f)))
+             (proc-type (args1 res1)
+               (cases tipo t2
+                 (proc-type (args2 res2)
+                   (and (= (length args1) (length args2))
+                        (listas-de-tipos-iguales? args1 args2)
+                        (tipos-iguales? res1 res2)))
+                 (else #f)))
+             (named-type (n1)
+               (cases tipo t2
+                 (named-type (n2) (eqv? n1 n2))
+                 (else #f)))
+             (else #t))))))
+
+(define listas-de-tipos-iguales?
+  (lambda (ts1 ts2)
+    (cond ((null? ts1) (null? ts2))
+          ((null? ts2) #f)
+          (else (and (tipos-iguales? (car ts1) (car ts2))
+                     (listas-de-tipos-iguales? (cdr ts1) (cdr ts2)))))))
+
+;; exigir-tipo : tipo x tipo x simbolo -> #t, o error con lo que se
+;; esperaba y lo que se encontró.
+(define exigir-tipo
+  (lambda (esperado encontrado quien)
+    (if (tipos-iguales? esperado encontrado)
+        #t
+        (eopl:error quien "se esperaba ~a y se encontró ~a"
+                    (tipo->texto esperado) (tipo->texto encontrado)))))
+
+;; unir-tipos : el tipo común de dos ramas. Si una es sin-retorno, vale el
+;; de la otra; si no, deben ser iguales.
+(define unir-tipos
+  (lambda (t1 t2 quien)
+    (cond ((sin-retorno? t1) t2)
+          ((sin-retorno? t2) t1)
+          (else (begin (exigir-tipo t1 t2 quien) t1)))))
+
+;; Un named-type debe nombrar un registro declarado; se revisa adentro de
+;; ref y de los tipos de procedimiento.
+(define verificar-tipo-valido
+  (lambda (t)
+    (cases tipo t
+      (ref-type (interno) (verificar-tipo-valido interno))
+      (proc-type (args res)
+        (begin
+          (for-each verificar-tipo-valido args)
+          (verificar-tipo-valido res)))
+      (named-type (n)
+        (if (registro-declarado? n)
+            #t
+            (eopl:error 'tipos "el tipo ~s no esta declarado" n)))
+      (else #t))))
+
+;; Los identificadores ligados juntos (let, parámetros, letrec) no se repiten.
+(define verificar-sin-repetidos
+  (lambda (ids quien)
+    (let ((r (primer-repetido ids)))
+      (if r
+          (eopl:error quien "el identificador ~s aparece dos veces" r)
+          #t))))
+
+;; ---- Ambiente de tipos --------------------------------------------------
+;; Liga identificadores a tipos, como el ambiente de la sección 4 los liga a
+;; valores. No hace falta una variante recursiva: letrec conoce el tipo de
+;; sus procedimientos antes de chequear los cuerpos, así que le basta con
+;; extender el ambiente con esos tipos.
+
+(define-datatype ambiente-tipos ambiente-tipos?
+  (amb-tipos-vacio)
+  (amb-tipos-extendido
+   (ids list?)
+   (tipos list?)
+   (amb ambiente-tipos?)))
+
+(define buscar-tipo
+  (lambda (tenv id)
+    (cases ambiente-tipos tenv
+      (amb-tipos-vacio ()
+        (eopl:error 'tipos "la variable ~s no esta declarada" id))
+      (amb-tipos-extendido (ids tipos resto)
+        (let ((pos (posicion-de id ids)))
+          (if pos
+              (elemento-en tipos pos)
+              (buscar-tipo resto id)))))))
+
+;; ---- Reglas de tipo de las primitivas ------------------------------------
+;; La aridad sale de la misma tabla que usa el intérprete (sección 8).
+
+;; Cada operando debe ser de una de las clases permitidas; el mensaje dice
+;; cuáles se esperaban.
+(define exigir-clase
+  (lambda (op t clases texto-esperado)
+    (if (or (sin-retorno? t) (memv (etiqueta-tipo t) clases))
+        #t
+        (eopl:error op "se esperaba ~a y se encontró ~a" texto-esperado (tipo->texto t)))))
+
+;; Las aritméticas y las relacionales: cada operando es numérico y los dos
+;; son del mismo tipo. Devuelve ese tipo.
+(define tipo-numerico
+  (lambda (op t1 t2)
+    (begin
+      (exigir-clase op t1 '(int float) "int o float")
+      (exigir-clase op t2 '(int float) "int o float")
+      (unir-tipos t1 t2 op))))
+
+;; == y != : los dos operandos del mismo tipo, y ese tipo es int, float,
+;; string, char o bool.
+(define tipo-comparable
+  (lambda (op t1 t2)
+    (let ((texto "int, float, string, char o bool")
+          (clases '(int float string char bool)))
+      (begin
+        (exigir-clase op t1 clases texto)
+        (exigir-clase op t2 clases texto)
+        (unir-tipos t1 t2 op)))))
+
+;; tipo-de-primitiva : simbolo x lista de tipo -> tipo
+(define tipo-de-primitiva
+  (lambda (op tipos)
+    (if (not (= (length tipos) (aridad-primitiva op)))
+        (eopl:error op "requiere ~s operando(s) y llegaron ~s"
+                    (aridad-primitiva op) (length tipos))
+        (cond
+          ((memv op '(+ - * /)) (tipo-numerico op (car tipos) (cadr tipos)))
+          ((eqv? op '%)
+           (begin
+             (exigir-tipo (int-type) (car tipos) '%)
+             (exigir-tipo (int-type) (cadr tipos) '%)
+             (int-type)))
+          ((memv op '(> < >= <=))
+           (begin (tipo-numerico op (car tipos) (cadr tipos)) (bool-type)))
+          ((memv op '(== !=))
+           (begin (tipo-comparable op (car tipos) (cadr tipos)) (bool-type)))
+          ((memv op '(and or))
+           (begin
+             (exigir-tipo (bool-type) (car tipos) op)
+             (exigir-tipo (bool-type) (cadr tipos) op)
+             (bool-type)))
+          ((eqv? op 'not)
+           (begin (exigir-tipo (bool-type) (car tipos) 'not) (bool-type)))
+          ((eqv? op 'concat)
+           (begin
+             (exigir-tipo (string-type) (car tipos) 'concat)
+             (exigir-tipo (string-type) (cadr tipos) 'concat)
+             (string-type)))
+          ((eqv? op 'length)
+           (begin (exigir-tipo (string-type) (car tipos) 'length) (int-type)))
+          ((eqv? op 'to-string) (string-type))
+          ((eqv? op 'to-number)
+           (begin (exigir-tipo (string-type) (car tipos) 'to-number) (int-type)))
+          ((eqv? op 'print) (unit-type))
+          (else (eopl:error 'tipos "primitiva desconocida ~s" op))))))
+
+;; ---- tipo-de: el tipo de cada expresión --------------------------------
+
+;; Tipos de una lista de expresiones, de izquierda a derecha, para que el
+;; primer error que se reporte sea el primero del texto.
+(define tipos-de-lista
+  (lambda (exps tenv)
+    (if (null? exps)
+        '()
+        (let ((t (tipo-de (car exps) tenv)))
+          (cons t (tipos-de-lista (cdr exps) tenv))))))
+
+;; tipo-de : expresion x ambiente-tipos -> tipo
+(define tipo-de
+  (lambda (exp tenv)
+    (cases expresion exp
+      (lit-exp (n) (int-type))
+      (float-exp (x) (float-type))
+      (string-exp (s) (string-type))
+      (char-exp (c) (char-type))
+      (true-exp () (bool-type))
+      (false-exp () (bool-type))
+      (unit-exp () (unit-type))
+      (var-exp (id) (buscar-tipo tenv id))
+      (let-exp (ids exps cuerpo)
+        (begin
+          (verificar-sin-repetidos ids 'let)
+          (let ((tipos (tipos-de-lista exps tenv)))
+            (tipo-de cuerpo (amb-tipos-extendido ids tipos tenv)))))
+      (ref-exp (e) (ref-type (tipo-de e tenv)))
+      (deref-exp (e) (contenido-de-ref (tipo-de e tenv) 'deref))
+      (set-exp (destino valor-exp)
+        (let ((contenido (contenido-de-ref (tipo-de destino tenv) 'set)))
+          (begin
+            (exigir-tipo contenido (tipo-de valor-exp tenv) 'set)
+            (unit-type))))
+      (begin-exp (primera resto)
+        (ultimo (tipos-de-lista (cons primera resto) tenv)))
+      (if-exp (prueba rama elif-pruebas elif-ramas sino)
+        (tipo-de-if (cons prueba elif-pruebas) (cons rama elif-ramas) sino tenv))
+      (while-exp (prueba cuerpo)
+        (begin
+          (exigir-tipo (bool-type) (tipo-de prueba tenv) 'while)
+          (tipo-de cuerpo tenv)
+          (unit-type)))
+      (prim-exp (prim exps)
+        (tipo-de-primitiva (primitiva->simbolo prim) (tipos-de-lista exps tenv)))
+      (proc-exp (ids tipos cuerpo)
+        (begin
+          (verificar-sin-repetidos ids 'proc)
+          (for-each verificar-tipo-valido tipos)
+          (proc-type tipos (tipo-de cuerpo (amb-tipos-extendido ids tipos tenv)))))
+      (apply-exp (operador operandos)
+        (tipo-de-apply (tipo-de operador tenv) (tipos-de-lista operandos tenv)))
+      (letrec-exp (tipos-res nombres idss tiposs cuerpos cuerpo)
+        (tipo-de-letrec tipos-res nombres idss tiposs cuerpos cuerpo tenv))
+      (atomic-exp (cuerpo var manejador)
+        (let ((t-cuerpo (tipo-de cuerpo tenv))
+              (t-manejador (tipo-de manejador
+                                    (amb-tipos-extendido (list var)
+                                                         (list (string-type))
+                                                         tenv))))
+          (unir-tipos t-cuerpo t-manejador 'atomic)))
+      (abort-exp (e)
+        (begin
+          (exigir-tipo (string-type) (tipo-de e tenv) 'abort)
+          tipo-sin-retorno))
+      (new-exp (nombre campos exps)
+        (tipo-de-new nombre campos (tipos-de-lista exps tenv)))
+      (field-exp (e campo)
+        (tipo-de-field (tipo-de e tenv) campo)))))
+
+(define ultimo
+  (lambda (lst)
+    (if (null? (cdr lst)) (car lst) (ultimo (cdr lst)))))
+
+;; deref y set: el tipo debe ser ref(T); devuelve T.
+(define contenido-de-ref
+  (lambda (t quien)
+    (if (sin-retorno? t)
+        tipo-sin-retorno
+        (cases tipo t
+          (ref-type (interno) interno)
+          (else (eopl:error quien "se esperaba ref(T) y se encontró ~a"
+                            (tipo->texto t)))))))
+
+;; if: cada prueba es bool y todas las ramas, el else incluido, tienen el
+;; mismo tipo, que es el del condicional.
+(define tipo-de-if
+  (lambda (pruebas ramas sino tenv)
+    (begin
+      (for-each (lambda (p) (exigir-tipo (bool-type) (tipo-de p tenv) 'if))
+                pruebas)
+      (unir-lista (tipos-de-lista (append ramas (list sino)) tenv) 'if))))
+
+(define unir-lista
+  (lambda (tipos quien)
+    (if (null? (cdr tipos))
+        (car tipos)
+        (unir-tipos (car tipos) (unir-lista (cdr tipos) quien) quien))))
+
+;; apply: el operador es un procedimiento, recibe tantos argumentos como
+;; parámetros tiene y cada uno del tipo de su parámetro.
+(define tipo-de-apply
+  (lambda (t-op t-args)
+    (if (sin-retorno? t-op)
+        tipo-sin-retorno
+        (cases tipo t-op
+          (proc-type (t-params t-res)
+            (if (= (length t-params) (length t-args))
+                (begin
+                  (comparar-argumentos t-params t-args 1)
+                  t-res)
+                (eopl:error 'apply "se esperaban ~s argumentos y llegaron ~s"
+                            (length t-params) (length t-args))))
+          (else (eopl:error 'apply "se esperaba un procedimiento y se encontró ~a"
+                            (tipo->texto t-op)))))))
+
+(define comparar-argumentos
+  (lambda (t-params t-args i)
+    (if (null? t-params)
+        #t
+        (if (tipos-iguales? (car t-params) (car t-args))
+            (comparar-argumentos (cdr t-params) (cdr t-args) (+ i 1))
+            (eopl:error 'apply "argumento ~s: se esperaba ~a y se encontró ~a"
+                        i (tipo->texto (car t-params)) (tipo->texto (car t-args)))))))
+
+;; letrec: el tipo declarado de cada procedimiento entra al ambiente antes
+;; de chequear los cuerpos, y eso permite la recursión simple y la mutua.
+;; Cada cuerpo debe tener el tipo de retorno declarado.
+(define tipo-de-letrec
+  (lambda (tipos-res nombres idss tiposs cuerpos cuerpo tenv)
+    (begin
+      (verificar-sin-repetidos nombres 'letrec)
+      (for-each verificar-tipo-valido tipos-res)
+      (for-each (lambda (tipos) (for-each verificar-tipo-valido tipos)) tiposs)
+      (let ((tenv-rec (amb-tipos-extendido
+                       nombres
+                       (map (lambda (tipos t-res) (proc-type tipos t-res))
+                            tiposs tipos-res)
+                       tenv)))
+        (begin
+          (for-each
+           (lambda (nombre ids tipos cuerpo-proc t-res)
+             (begin
+               (verificar-sin-repetidos ids 'letrec)
+               (let ((t-cuerpo (tipo-de cuerpo-proc
+                                        (amb-tipos-extendido ids tipos tenv-rec))))
+                 (if (tipos-iguales? t-res t-cuerpo)
+                     #t
+                     (eopl:error 'letrec "~s declara ~a y su cuerpo es ~a"
+                                 nombre (tipo->texto t-res) (tipo->texto t-cuerpo))))))
+           nombres idss tiposs cuerpos tipos-res)
+          (tipo-de cuerpo tenv-rec))))))
+
+;; new: el registro existe, están todos sus campos, sin sobrantes ni
+;; repetidos, y cada uno tiene el tipo declarado.
+(define tipo-de-new
+  (lambda (nombre campos t-exps)
+    (let ((declarados (campos-de-registro nombre 'new))
+          (t-declarados (tipos-de-registro nombre 'new)))
+      (begin
+        (verificar-campos 'new nombre declarados campos)
+        (for-each
+         (lambda (campo t)
+           (let ((esperado (elemento-en t-declarados (posicion-de campo declarados))))
+             (if (tipos-iguales? esperado t)
+                 #t
+                 (eopl:error 'new "campo ~s de ~s: se esperaba ~a y se encontró ~a"
+                             campo nombre (tipo->texto esperado) (tipo->texto t)))))
+         campos t-exps)
+        (named-type nombre)))))
+
+;; field: la expresión es de un tipo registro que declara el campo.
+(define tipo-de-field
+  (lambda (t campo)
+    (if (sin-retorno? t)
+        tipo-sin-retorno
+        (cases tipo t
+          (named-type (nombre)
+            (let ((pos (posicion-de campo (campos-de-registro nombre 'field))))
+              (if pos
+                  (elemento-en (tipos-de-registro nombre 'field) pos)
+                  (eopl:error 'field "el registro ~s no tiene el campo ~s"
+                              nombre campo))))
+          (else (eopl:error 'field "se esperaba un registro y se encontró ~a"
+                            (tipo->texto t)))))))
+
+;; ---- Chequeo del programa ---------------------------------------------
+
+;; Las declaraciones: nombres de registro distintos, campos sin repetir y
+;; tipos de campo que existan (un campo puede ser de otro registro).
+(define verificar-declaraciones
+  (lambda (decls)
+    (begin
+      (verificar-sin-repetidos
+       (map (lambda (d) (cases decl-registro d (record-decl (n campos tipos) n)))
+            decls)
+       'record)
+      (for-each
+       (lambda (d)
+         (cases decl-registro d
+           (record-decl (n campos tipos)
+             (begin
+               (verificar-sin-repetidos campos 'record)
+               (for-each verificar-tipo-valido tipos)))))
+       decls))))
+
+;; tipo-de-programa : programa -> tipo
+(define tipo-de-programa
+  (lambda (pgm)
+    (cases programa pgm
+      (un-programa (decls cuerpo)
+        (begin
+          (declarar-registros! decls)
+          (verificar-declaraciones decls)
+          (tipo-de cuerpo (amb-tipos-vacio)))))))
+
+;; Recibe el programa y lo devuelve si está bien tipado; si no, aborta con
+;; eopl:error antes de que se evalúe.
 (define chequear-programa
-  (lambda (pgm) pgm))
+  (lambda (pgm)
+    (begin
+      (tipo-de-programa pgm)
+      pgm)))
 
 ;; Tipo del programa, escrito como texto: "int", "ref(bool)", "(int -> int)".
 (define tipo-del-programa
   (lambda (texto)
-    (eopl:error 'tipo-del-programa "el chequeador de tipos llega en la segunda entrega")))
+    (tipo->texto (tipo-de-programa (scan&parse texto)))))
+
 
 ;;; ==========================================================
 ;;; 8. Interpretador

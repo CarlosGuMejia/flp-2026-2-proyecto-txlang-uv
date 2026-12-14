@@ -581,6 +581,89 @@
   "new Fantasma { x = 1 }"
   "el registro Fantasma no esta declarado")
 
+;; ---- Chequeo de tipos: programas bien tipados (Carlos) -----------------
+
+(prueba-tipo "tipo de un literal" "42" "int")
+(prueba-tipo "tipo de un proc" "proc (x: int) x end" "(int -> int)")
+(prueba-tipo "tipo de una referencia" "ref(true)" "ref(bool)")
+(prueba-tipo "proc que recibe una referencia y un procedimiento"
+  "proc (r: ref(int), f: (int -> bool)) apply f(deref(r)) end"
+  "(ref(int), (int -> bool) -> bool)")
+(prueba-tipo "aritmética de flotantes" "let x = 1.5 in /(x, 2.0) end" "float")
+(prueba-tipo "letrec: el tipo declarado permite la recursión mutua"
+  "letrec bool par (n: int) = if ==(n, 0) then true else apply impar(-(n, 1)) end
+          bool impar (n: int) = if ==(n, 0) then false else apply par(-(n, 1)) end
+   in par end"
+  "(int -> bool)")
+(prueba-tipo "abort es compatible con cualquier tipo esperado"
+  "if true then abort(\"no\") else \"si\" end" "string")
+(prueba-tipo "atomic: el cuerpo aborta y el manejador fija el tipo"
+  "atomic abort(\"x\") onfail (m) length(m) end" "int")
+(prueba-tipo "while y print tienen tipo unit"
+  "begin while false do print(1) end; print(\"fin\") end" "unit")
+(prueba-tipo "el nombre de un registro es un tipo"
+  "record Punto { x: int, y: int } new Punto { x = 1, y = 2 }" "Punto")
+(prueba-tipo "field devuelve el tipo declarado del campo"
+  "record Cuenta { titular: string, saldo: ref(int) }
+   field(new Cuenta { titular = \"Ana\", saldo = ref(0) }, saldo)"
+  "ref(int)")
+
+;; ---- Chequeo de tipos: programas mal tipados (Carlos) ------------------
+;; Cada uno con el error que debe reportar el chequeador: qué esperaba y
+;; qué encontró. Ninguno llega a evaluarse.
+
+(prueba-error "mal tipado: escribir un int en una ref(bool) (ejemplo 9)"
+  "let bandera = ref(true) in set bandera := 1 end"
+  "set: se esperaba bool y se encontró int")
+(prueba-error "mal tipado: deref de algo que no es referencia"
+  "deref(5)" "deref: se esperaba ref(T) y se encontró int")
+(prueba-error "mal tipado: suma de int y bool"
+  "+(1, true)" "+: se esperaba int o float y se encontró bool")
+(prueba-error "mal tipado: suma de int y float"
+  "+(1, 2.5)" "+: se esperaba int y se encontró float")
+(prueba-error "mal tipado: % entre flotantes"
+  "%(5.0, 2.0)" "%: se esperaba int y se encontró float")
+(prueba-error "mal tipado: la prueba de un if no es bool"
+  "if 1 then 2 else 3 end" "if: se esperaba bool y se encontró int")
+(prueba-error "mal tipado: ramas de distinto tipo (en ejecución daría 1)"
+  "if true then 1 else \"uno\" end" "if: se esperaba int y se encontró string")
+(prueba-error "mal tipado: la condición de un while no es bool"
+  "while 1 do unit end" "while: se esperaba bool y se encontró int")
+(prueba-error "mal tipado: argumento de tipo equivocado"
+  "apply proc (x: int) x end (true)"
+  "apply: argumento 1: se esperaba int y se encontró bool")
+(prueba-error "mal tipado: aplicar algo que no es procedimiento"
+  "apply 5 (1)" "apply: se esperaba un procedimiento y se encontró int")
+(prueba-error "mal tipado: cantidad de argumentos"
+  "let f = proc (x: int) x end in apply f (1, 2) end"
+  "apply: se esperaban 1 argumentos y llegaron 2")
+(prueba-error "mal tipado: el cuerpo de letrec no da el tipo declarado"
+  "letrec int f (n: int) = true in apply f(1) end"
+  "letrec: f declara int y su cuerpo es bool")
+(prueba-error "mal tipado: cuerpo y manejador de atomic de distinto tipo"
+  "atomic 1 onfail (m) m end" "atomic: se esperaba int y se encontró string")
+(prueba-error "mal tipado: el identificador del manejador es string"
+  "atomic abort(\"x\") onfail (m) +(m, 1) end"
+  "+: se esperaba int o float y se encontró string")
+(prueba-error "mal tipado: abort con algo que no es cadena"
+  "atomic abort(42) onfail (m) 0 end" "abort: se esperaba string y se encontró int")
+(prueba-error "mal tipado: campo de registro con tipo equivocado"
+  "record Punto { x: int, y: int } new Punto { x = 1, y = true }"
+  "new: campo y de Punto: se esperaba int y se encontró bool")
+(prueba-error "mal tipado: field sobre algo que no es registro"
+  "field(5, x)" "field: se esperaba un registro y se encontró int")
+(prueba-error "mal tipado: concat con un número"
+  "concat(\"a\", 1)" "concat: se esperaba string y se encontró int")
+(prueba-error "mal tipado: == entre referencias"
+  "==(ref(1), ref(1))"
+  "==: se esperaba int, float, string, char o bool y se encontró ref(int)")
+(prueba-error "mal tipado: tipo de parámetro no declarado"
+  "proc (x: Fantasma) x end" "el tipo Fantasma no esta declarado")
+(prueba-error "mal tipado: primitiva con más operandos de los que recibe"
+  "+(1, 2, 3)" "+: requiere 2 operando(s) y llegaron 3")
+(prueba-error "mal tipado: el mismo identificador dos veces en un let"
+  "let x = 1, x = 2 in x end" "let: el identificador x aparece dos veces")
+
 ;;; ==========================================================
 ;;; Resumen
 ;;; ==========================================================
