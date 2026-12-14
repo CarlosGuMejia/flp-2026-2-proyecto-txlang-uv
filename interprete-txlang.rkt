@@ -579,6 +579,9 @@
 ;; (sección 5); aquí no se inspecciona, solo se imprime.
 ;; valor-clausura guarda los parámetros (lista de símbolos), el cuerpo (una
 ;; expresión) y el ambiente en que se creó el procedimiento.
+;; valor-registro guarda el nombre del registro, sus campos en el orden de
+;; la declaración y los valores en ese mismo orden. Un registro es
+;; inmutable: lo mutable es la celda que guarde en un campo de tipo ref.
 
 (define cualquier-cosa? (lambda (x) #t))
 
@@ -593,7 +596,11 @@
   (valor-clausura
    (params list?)
    (cuerpo cualquier-cosa?)
-   (amb ambiente?)))
+   (amb ambiente?))
+  (valor-registro
+   (nombre symbol?)
+   (campos list?)
+   (vals list?)))
 
 ;; Texto de cualquier valor. Las cadenas y los caracteres salen tal cual, sin
 ;; comillas; unit sale como "unit".
@@ -610,11 +617,99 @@
         (if (number? r)
             (string-append "<ref " (number->string r) ">")
             "<ref>"))
-      (valor-clausura (params cuerpo amb) "<procedimiento>"))))
+      (valor-clausura (params cuerpo amb) "<procedimiento>")
+      (valor-registro (nombre campos vals)
+        (string-append (symbol->string nombre) " { "
+                       (unir (map (lambda (c v)
+                                    (string-append (symbol->string c) " = "
+                                                   (valor->texto v)))
+                                  campos vals)
+                             ", ")
+                       " }")))))
 
 ;;; ==========================================================
 ;;; 7. Chequeador de tipos (segunda entrega)
 ;;; ==========================================================
+
+;; ---- Registros declarados ---------------------------------------------
+;;
+;; Las declaraciones record del programa. Las consultan el chequeador (para
+;; los tipos de los campos) y eval-new y eval-field (para los nombres). El
+;; nombre de un registro es también un tipo: named-type.
+;;
+;; Interfaz:
+;;   (declarar-registros! decls)          -> fija las declaraciones del programa
+;;   (registro-declarado? nombre)         -> #t si hay un record con ese nombre
+;;   (campos-de-registro nombre quien)    -> campos en orden de declaración
+;;   (tipos-de-registro nombre quien)     -> tipos de esos campos, en el mismo orden
+
+(define registros-declarados '())
+
+(define declarar-registros!
+  (lambda (decls) (set! registros-declarados decls)))
+
+;; La declaración del registro, o #f si no existe.
+(define buscar-registro
+  (lambda (nombre decls)
+    (if (null? decls)
+        #f
+        (cases decl-registro (car decls)
+          (record-decl (n campos tipos)
+            (if (eqv? n nombre)
+                (car decls)
+                (buscar-registro nombre (cdr decls))))))))
+
+(define registro-declarado?
+  (lambda (nombre)
+    (if (buscar-registro nombre registros-declarados) #t #f)))
+
+(define declaracion-de
+  (lambda (nombre quien)
+    (let ((d (buscar-registro nombre registros-declarados)))
+      (if d
+          d
+          (eopl:error quien "el registro ~s no esta declarado" nombre)))))
+
+(define campos-de-registro
+  (lambda (nombre quien)
+    (cases decl-registro (declaracion-de nombre quien)
+      (record-decl (n campos tipos) campos))))
+
+(define tipos-de-registro
+  (lambda (nombre quien)
+    (cases decl-registro (declaracion-de nombre quien)
+      (record-decl (n campos tipos) tipos))))
+
+;; El primer elemento repetido de la lista de símbolos, o #f.
+(define primer-repetido
+  (lambda (ids)
+    (cond ((null? ids) #f)
+          ((memv (car ids) (cdr ids)) (car ids))
+          (else (primer-repetido (cdr ids))))))
+
+;; Una construcción new da todos los campos declarados, ninguno de más y
+;; ninguno dos veces. La usan el chequeador y eval-new.
+(define verificar-campos
+  (lambda (quien nombre declarados dados)
+    (let ((repetido (primer-repetido dados))
+          (sobrante (primero-que-no-esta dados declarados))
+          (faltante (primero-que-no-esta declarados dados)))
+      (cond (repetido (eopl:error quien "el campo ~s aparece dos veces en ~s"
+                                  repetido nombre))
+            (sobrante (eopl:error quien "el registro ~s no declara el campo ~s"
+                                  nombre sobrante))
+            (faltante (eopl:error quien "al registro ~s le falta el campo ~s"
+                                  nombre faltante))
+            (else #t)))))
+
+;; El primer símbolo de ids que no está en otros, o #f.
+(define primero-que-no-esta
+  (lambda (ids otros)
+    (cond ((null? ids) #f)
+          ((memv (car ids) otros) (primero-que-no-esta (cdr ids) otros))
+          (else (car ids)))))
+
+;; ---- Chequeo del programa ---------------------------------------------
 ;; Recibe el programa y lo devuelve si está bien tipado; si no, aborta con
 ;; eopl:error antes de que se evalúe. Mientras no exista, deja pasar todo.
 
@@ -728,13 +823,34 @@
           (eopl:error 'abort "abort fuera de un bloque atomic: ~a" mensaje)
           ((car pila-salidas) (aborto mensaje))))))
 
+;; ---- Registros: new y field (Carlos) ---------------------------------
+
+;; new R { c1 = e1, ..., cn = en }: verifica los campos contra la
+;; declaración, evalúa las expresiones de izquierda a derecha en el orden en
+;; que están escritas y guarda los valores en el orden de la declaración.
 (define eval-new
   (lambda (nombre campos exps amb)
-    (eopl:error 'new "llega en la segunda entrega")))
+    (let ((declarados (campos-de-registro nombre 'new)))
+      (begin
+        (verificar-campos 'new nombre declarados campos)
+        (let ((vals (evaluar-lista exps amb)))
+          (valor-registro nombre
+                          declarados
+                          (map (lambda (c) (elemento-en vals (posicion-de c campos)))
+                               declarados)))))))
 
+;; field(E, c): E debe evaluar a un registro que tenga el campo c.
 (define eval-field
   (lambda (e campo amb)
-    (eopl:error 'field "llega en la segunda entrega")))
+    (let ((v (value-of e amb)))
+      (cases valor v
+        (valor-registro (nombre campos vals)
+          (let ((pos (posicion-de campo campos)))
+            (if pos
+                (elemento-en vals pos)
+                (eopl:error 'field "el registro ~s no tiene el campo ~s"
+                            nombre campo))))
+        (else (eopl:error 'field "~a no es un registro" (valor->texto v)))))))
 
 ;; Funciones auxiliares de value-of para let, proc, apply y letrec. Reciben
 ;; las piezas del árbol ya separadas, así que no dependen de cómo se llamen
@@ -1095,6 +1211,8 @@
   (lambda (texto)
     (let ((pgm (scan&parse texto)))
       (begin
+        (cases programa pgm
+          (un-programa (decls cuerpo) (declarar-registros! decls)))
         (chequear-programa pgm)
         (inicializar-almacen!)
         (inicializar-salidas!)

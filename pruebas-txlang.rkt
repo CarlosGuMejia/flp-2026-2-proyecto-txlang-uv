@@ -530,6 +530,47 @@
 (prueba-error "abort fuera de todo bloque atomic"
   "abort(\"sin bloque\")" "abort fuera de un bloque atomic: sin bloque")
 
+;; ---- Registros (Carlos) ------------------------------------------------
+
+(prueba "registro: los campos se dan en cualquier orden"
+  "record Punto { x: int, y: int }
+   let p = new Punto { y = 2, x = 10 } in -(field(p, x), field(p, y)) end"
+  "8")
+(prueba "registro: el valor se imprime con los campos en el orden declarado"
+  "record Punto { x: int, y: int }
+   to-string(new Punto { y = 2, x = 1 })"
+  "Punto { x = 1, y = 2 }")
+(prueba "registro: un procedimiento que recibe el registro escribe en su celda"
+  "record Cuenta { titular: string, saldo: ref(int) }
+   let c = new Cuenta { titular = \"Ana\", saldo = ref(100) },
+       depositar = proc (k: Cuenta, x: int)
+                     set field(k, saldo) := +(deref(field(k, saldo)), x)
+                   end
+   in begin apply depositar(c, 50); deref(field(c, saldo)) end end"
+  "150")
+(prueba "registro: dos records, uno con un campo del tipo del otro"
+  "record Punto { x: int, y: int }
+   record Linea { desde: Punto, hasta: Punto }
+   let l = new Linea { desde = new Punto { x = 0, y = 0 },
+                       hasta = new Punto { x = 3, y = 4 } }
+   in +(field(field(l, hasta), x), field(field(l, hasta), y)) end"
+  "7")
+(prueba-error "registro: falta un campo"
+  "record Punto { x: int, y: int } new Punto { x = 1 }"
+  "al registro Punto le falta el campo y")
+(prueba-error "registro: sobra un campo"
+  "record Punto { x: int, y: int } new Punto { x = 1, y = 2, z = 3 }"
+  "el registro Punto no declara el campo z")
+(prueba-error "registro: un campo repetido"
+  "record Punto { x: int, y: int } new Punto { x = 1, x = 2, y = 3 }"
+  "el campo x aparece dos veces en Punto")
+(prueba-error "registro: field de un campo que no existe"
+  "record Punto { x: int, y: int } field(new Punto { x = 1, y = 2 }, z)"
+  "el registro Punto no tiene el campo z")
+(prueba-error "registro: new de un registro no declarado"
+  "new Fantasma { x = 1 }"
+  "el registro Fantasma no esta declarado")
+
 ;;; ==========================================================
 ;;; Resumen
 ;;; ==========================================================
