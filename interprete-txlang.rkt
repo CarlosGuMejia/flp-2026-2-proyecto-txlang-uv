@@ -7,14 +7,16 @@
   Lenguajes de Programación, Universidad del Valle.
 
   El archivo va en nueve secciones, en el orden en que se construye un
-  interpretador. La primera entrega llena las secciones 1 a 6 y la 8; la
-  segunda agrega al almacén el registro que permite revertir, los registros
-  del lenguaje y el chequeador de tipos de la sección 7.
+  interpretador, la misma división que trae el repositorio base:
 
-  Lo que hay ahora es el andamiaje mínimo para que las baterías corran: una
-  gramática con un solo literal, un value-of de una cláusula y la interfaz
-  que usan pruebas-txlang.rkt y ejemplos-anexo.rkt. Todo lo demás lo pone el
-  grupo, siguiendo la gramática y la semántica del enunciado.
+    1. Especificación léxica          6. Valores expresados
+    2. Especificación gramatical      7. Registros declarados y chequeador de tipos
+    3. Unparse                        8. Interpretador: value-of, primitivas,
+    4. TAD ambiente                      atomic, abort, new y field
+    5. TAD almacén y transacciones    9. Interfaz: interpretar, correr
+
+  interpretar hace, en orden: scan&parse, chequeo de tipos (un programa mal
+  tipado no se evalúa) y evaluación con un almacén vacío.
 |#
 ;;; ==========================================================
 ;;; 1. Especificación léxica
@@ -1149,9 +1151,9 @@
 
 ;; value-of: cada variante llama a su función auxiliar con las piezas del
 ;; árbol ya separadas. Los literales y las variables se resuelven aquí mismo.
-;; Las funciones de let, proc, apply, letrec, ref, deref, set, begin, if, while
-;; y prim son las de abajo (Juan y Carlos). atomic, abort, new y field quedan
-;; para la segunda entrega.
+;; Las funciones de let, proc, apply y letrec (Juan); ref, deref, set, begin,
+;; if, while y las primitivas (Carlos, entrega 1); atomic, abort, new y field
+;; (Carlos, entrega 2) son las de abajo.
 (define value-of
   (lambda (exp amb)
     (cases expresion exp
